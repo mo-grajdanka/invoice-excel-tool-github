@@ -136,6 +136,35 @@ def last_template_row(ws, mapping: SheetMap) -> int:
     return max(2, ws.max_row)
 
 
+def next_safe_row(wb, raw: bytes, sheet_name: str, count: int = 1) -> tuple[int, bool]:
+    """Reuse the formatted-but-empty rows directly after actual line items.
+
+    Do not write over prefilled statuses, invoices, totals, formulas, notes,
+    comments or merged cells. In those situations retain the old append-only
+    behavior rather than silently overwriting existing Excel information.
+    """
+    if count < 1:
+        raise ValueError("Нужно добавить хотя бы одну позицию")
+    ws, mapping = wb[sheet_name], SHEET_MAPS[sheet_name]
+    logical_start = last_template_row(ws, mapping) + 1
+    physical_start = last_physical_row(raw, sheet_name) + 1
+    if logical_start >= physical_start:
+        return logical_start, False
+
+    end = max(ws.max_row, logical_start + count - 1)
+    # A footer, reserved invoice record or other nonempty row anywhere below the
+    # last item is a structural boundary. Keep it in place and append after it.
+    # This also avoids fragmenting a batch around prefilled rows.
+    for merged in ws.merged_cells.ranges:
+        if merged.min_row <= end and merged.max_row >= logical_start:
+            return physical_start, True
+    for i in range(logical_start, end + 1):
+        for cell in ws[i]:
+            if cell.value is not None or cell.comment is not None or cell.hyperlink is not None:
+                return physical_start, True
+    return logical_start, False
+
+
 def workbook_sheet_preview(wb, sheet_name: str, limit: int = 6) -> list[dict[str, Any]]:
     ws, mapping = wb[sheet_name], SHEET_MAPS[sheet_name]
     rows = []
@@ -244,7 +273,7 @@ def add_items(raw: bytes, sheet_name: str, lines: list[dict], *, supplier: str =
     m, ws = SHEET_MAPS[sheet_name], wb[sheet_name]
     dt = parse_date(invoice_date)
     supplier, invoice, purpose = (safe_text(x) for x in (supplier, invoice, purpose))
-    start = last_physical_row(raw, sheet_name) + 1
+    start, _reserved_rows = next_safe_row(wb, raw, sheet_name, len(parsed))
     template = last_template_row(ws, m)
     ordinal = 0
     if m.ordinal_col:

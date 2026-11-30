@@ -12,10 +12,9 @@ import streamlit as st
 from batch_writer import append_invoice_batch
 from excel_writer import (
     SHEET_MAPS, normalize, number, possible_duplicates, read_workbook,
-    supported_sheets, workbook_sheet_preview,
+    supported_sheets, workbook_sheet_preview, next_safe_row,
 )
 from ocr import DEFAULT_MODEL, parse_invoice_pdf
-from xlsx_patch import last_physical_row
 
 MAX_INVOICES = 8
 MAX_PDF_SIZE = 18 * 1024 * 1024
@@ -132,7 +131,11 @@ st.success(f"Excel загружен · всего листов: {len(wb.sheetnam
 with st.expander("Посмотреть последние записи и место добавления"):
     preview_sheet = st.selectbox("Лист для просмотра", sheets, key="preview_sheet")
     st.dataframe(workbook_sheet_preview(wb, preview_sheet), hide_index=True, use_container_width=True)
-    st.caption(f"Добавление начинается после последней строки: {last_physical_row(xlsx_bytes, preview_sheet)}.")
+    suggested, has_reserved = next_safe_row(wb, xlsx_bytes, preview_sheet)
+    if has_reserved:
+        st.warning(f"Следующая позиция — строка {suggested}: после последних товаров есть заполненные служебные строки. Они не будут перезаписаны.")
+    else:
+        st.caption(f"Следующая позиция (предварительно) — строка {suggested}. Пустые оформленные строки используются без пропусков.")
 
 st.subheader("3. Распознавание")
 key = secret("OPENROUTER_API_KEY")

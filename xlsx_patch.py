@@ -134,6 +134,79 @@ def _extend_payment_validation(xml: str, start: int, end: int) -> str:
     return re.sub(r'(<dataValidation\b[^>]*\bsqref=")([^"]+)(")', replace, xml, count=1)
 
 
+def _update_rows_in_place(xml: str, template_row: int, start: int,
+                          rows: list[dict[str, object]]) -> str:
+    """Insert or fill consecutive worksheet rows in numeric order, never overwrite data.
+
+    XML outside the selected worksheet's sheetData is retained byte-for-byte.
+    Styled, genuinely empty rows may be reused instead of skipping to the
+    worksheet's artificially large formatted dimension.
+    """
+    _, default_styles = extract_template(xml, template_row)
+    template_attrs, _ = extract_template(xml, template_row)
+    area = re.search(r'<sheetData(?P<attrs>\s[^>]*)?>(?P<body>.*?)</sheetData>', xml, re.DOTALL)
+    if area is None:
+        raise ValueError("Некорректный XML: отсутствует sheetData")
+    body = area.group("body")
+    row_pattern = re.compile(r'<row\b(?P<attrs>[^>]*?)(?:\s*/>|>(?P<body>.*?)</row>)', re.DOTALL)
+    matches = list(row_pattern.finditer(body))
+    end = start + len(rows) - 1
+    row_ids = []
+    replacements = {}
+    for match in matches:
+        attr = match.group("attrs")
+        ref = re.search(r'\br="(\d+)"', attr)
+        if ref is None:
+            raise ValueError("Найдена строка без номера в XML")
+        index = int(ref.group(1))
+        row_ids.append(index)
+        if not start <= index <= end:
+            continue
+        # Excel may use namespace-prefixed attributes such as x14ac:dyDescent
+        # on <row>. Parse cells without detaching the row from its namespaces.
+        cell_pattern = re.compile(r'<c\b(?P<attrs>[^>]*?)(?:\s*/>|>(?P<body>.*?)</c>)', re.DOTALL)
+        row_body = match.group('body') or ''
+        cells = list(cell_pattern.finditer(row_body))
+        remainder = cell_pattern.sub('', row_body).strip()
+        if remainder:
+            raise ValueError(f"Строка {index} содержит служебные данные")
+        existing_styles = {}
+        for cell in cells:
+            if cell.group('body') and cell.group('body').strip():
+                raise ValueError(f"Строка {index} уже содержит значения или формулы")
+            attrs_cell = cell.group('attrs')
+            addr = re.search(r'\br="([A-Z]+)\d+"', attrs_cell)
+            sty = re.search(r'\bs="(\d+)"', attrs_cell)
+            if addr and sty:
+                existing_styles[addr.group(1)] = sty.group(1)
+        local_attrs = re.sub(r'\br="\d+"', 'r="{ROW}"', attr, count=1)
+        replacements[index] = (local_attrs, {**default_styles, **existing_styles})
+    if row_ids != sorted(row_ids) or len(row_ids) != len(set(row_ids)):
+        raise ValueError("Нарушен порядок строк в исходном Excel")
+
+    output, cursor, next_row = [], 0, start
+    for match, row_num in zip(matches, row_ids):
+        output.append(body[cursor:match.start()])
+        while next_row <= end and next_row < row_num:
+            output.append(_build_row(next_row, rows[next_row - start],
+                                     template_attrs, default_styles))
+            next_row += 1
+        if start <= row_num <= end:
+            attrs, styles = replacements[row_num]
+            output.append(_build_row(row_num, rows[row_num - start], attrs, styles))
+            next_row = row_num + 1
+        else:
+            output.append(match.group(0))
+        cursor = match.end()
+    while next_row <= end:
+        output.append(_build_row(next_row, rows[next_row - start],
+                                 template_attrs, default_styles))
+        next_row += 1
+    output.append(body[cursor:])
+    new_body = ''.join(output)
+    return xml[:area.start('body')] + new_body + xml[area.end('body'):]
+
+
 def append_rows_preserving_original(raw: bytes, sheet_name: str, template_row: int,
                                     start: int, rows: list[dict[str, object]],
                                     *, extend_status_validation: bool = False) -> bytes:
@@ -143,15 +216,13 @@ def append_rows_preserving_original(raw: bytes, sheet_name: str, template_row: i
     with ZipFile(inbuf, 'r') as original:
         target_path = target_sheet_xml(original, sheet_name)
         target_xml = original.read(target_path).decode('utf-8')
-        row_attrs, style_map = extract_template(target_xml, template_row)
-        appended = "".join(_build_row(start + i, values, row_attrs, style_map)
-                           for i, values in enumerate(rows))
-        if '</sheetData>' not in target_xml:
-            raise ValueError("Некорректный XML исходного листа")
-        target_xml = target_xml.replace('</sheetData>', appended + '</sheetData>', 1)
         final_row = start + len(rows) - 1
-        target_xml = _update_dimension(target_xml, final_row)
-        target_xml = _update_autofilter(target_xml, final_row)
+        target_xml = _update_rows_in_place(target_xml, template_row, start, rows)
+        # Never shrink the dimension/filter when filling preformatted empty rows.
+        original_end = last_physical_row(raw, sheet_name)
+        if final_row > original_end:
+            target_xml = _update_dimension(target_xml, final_row)
+            target_xml = _update_autofilter(target_xml, final_row)
         if extend_status_validation:
             target_xml = _extend_payment_validation(target_xml, start, final_row)
         # Validate the only part being changed before returning the updated ZIP.
