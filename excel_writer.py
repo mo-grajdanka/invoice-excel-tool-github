@@ -137,11 +137,13 @@ def last_template_row(ws, mapping: SheetMap) -> int:
 
 
 def next_safe_row(wb, raw: bytes, sheet_name: str, count: int = 1) -> tuple[int, bool]:
-    """Reuse the formatted-but-empty rows directly after actual line items.
+    """Find the earliest safe contiguous area after the last actual item.
 
-    Do not write over prefilled statuses, invoices, totals, formulas, notes,
-    comments or merged cells. In those situations retain the old append-only
-    behavior rather than silently overwriting existing Excel information.
+    A few immediately adjacent service/footer rows (e.g. a 'доплата'
+    formula) are preserved and skipped, without forcing an append past
+    hundreds of styled-but-otherwise-empty rows. If a protected cell or
+    merged region appears later after an empty gap, fall back to the
+    physical end of the worksheet to avoid overwriting or splitting records.
     """
     if count < 1:
         raise ValueError("Нужно добавить хотя бы одну позицию")
@@ -151,18 +153,29 @@ def next_safe_row(wb, raw: bytes, sheet_name: str, count: int = 1) -> tuple[int,
     if logical_start >= physical_start:
         return logical_start, False
 
-    end = max(ws.max_row, logical_start + count - 1)
-    # A footer, reserved invoice record or other nonempty row anywhere below the
-    # last item is a structural boundary. Keep it in place and append after it.
-    # This also avoids fragmenting a batch around prefilled rows.
-    for merged in ws.merged_cells.ranges:
-        if merged.min_row <= end and merged.max_row >= logical_start:
-            return physical_start, True
-    for i in range(logical_start, end + 1):
-        for cell in ws[i]:
-            if cell.value is not None or cell.comment is not None or cell.hyperlink is not None:
-                return physical_start, True
-    return logical_start, False
+    merged_ranges = tuple(ws.merged_cells.ranges)
+
+    def occupied(row: int) -> bool:
+        for merged in merged_ranges:
+            if merged.min_row <= row <= merged.max_row:
+                return True
+        return any(
+            cell.value is not None or cell.comment is not None or cell.hyperlink is not None
+            for cell in ws[row]
+        )
+
+    # Move past service rows immediately adjacent to the final item.
+    start = logical_start
+    while start < physical_start and occupied(start):
+        start += 1
+
+    # Only use this earlier region if it is empty all the way through any
+    # pre-existing rows (including ones beyond the requested batch size).
+    # A later populated footer may mean that moving data there is unsafe.
+    scan_end = max(ws.max_row, start + count - 1)
+    if any(occupied(row) for row in range(start, scan_end + 1)):
+        return physical_start, True
+    return start, start != logical_start
 
 
 def workbook_sheet_preview(wb, sheet_name: str, limit: int = 6) -> list[dict[str, Any]]:
