@@ -16,6 +16,7 @@ from excel_writer import (
     supported_sheets, workbook_sheet_preview, next_safe_row,
 )
 from ocr import DEFAULT_MODEL, parse_invoice_pdf
+from buyer_identity import complete_buyer_inn
 from sheet_routing import suggest_sheet
 
 MAX_INVOICES = 8
@@ -219,6 +220,7 @@ if parse_clicked:
             try:
                 with st.spinner(f"Счёт {completed}/{len(checks)}: {file.name} ({pages} стр.)…"):
                     parsed = parse_invoice_pdf(pdf_bytes, file.name, key, model=model, engine=engine)
+                    parsed = complete_buyer_inn(parsed, pdf_bytes)
                 new_docs.append(add_document(file_fingerprint(file.name, pdf_bytes, index), file.name, parsed))
                 if not parsed.get("items"):
                     st.session_state["parse_errors"].append(
