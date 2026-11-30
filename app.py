@@ -4,6 +4,7 @@ from __future__ import annotations
 from hashlib import sha256
 import hmac
 import os
+from collections.abc import Mapping
 from pathlib import Path
 
 import pandas as pd
@@ -15,6 +16,7 @@ from excel_writer import (
     supported_sheets, workbook_sheet_preview, next_safe_row,
 )
 from ocr import DEFAULT_MODEL, parse_invoice_pdf
+from sheet_routing import suggest_sheet
 
 MAX_INVOICES = 8
 MAX_PDF_SIZE = 18 * 1024 * 1024
@@ -34,6 +36,15 @@ def secret(name: str, default: str = "") -> str:
         return str(st.secrets.get(name, os.environ.get(name, default)))
     except Exception:
         return os.environ.get(name, default)
+
+
+def private_sheet_rules() -> dict:
+    """Read buyer-to-sheet correspondences privately (never from GitHub)."""
+    try:
+        value = st.secrets.get("BUYER_SHEET_RULES", {})
+        return dict(value) if isinstance(value, Mapping) else {}
+    except Exception:
+        return {}
 
 
 def pdf_quality(pdf_bytes: bytes) -> tuple[int, str]:
@@ -70,12 +81,18 @@ def reset_if_uploads_changed(xlsx_bytes: bytes | None, pdf_files: list) -> None:
         st.session_state["documents"] = []
         st.session_state["parse_errors"] = []
         st.session_state["editor_revision"] = st.session_state.get("editor_revision", 0) + 1
+        # A prior worksheet choice must not carry into a different workbook.
+        for state_key in list(st.session_state):
+            if state_key.startswith(("sheet_pdf_", "sheet_manual_")):
+                del st.session_state[state_key]
 
 
 def add_document(doc_id: str, filename: str, parsed: dict) -> dict:
     """Attach per-invoice editable metadata before Streamlit widgets are created."""
     for field, value in (
         ("supplier", parsed.get("supplier", "")),
+        ("buyer", parsed.get("buyer", "")),
+        ("buyer_inn", parsed.get("buyer_inn", "")),
         ("invoice", parsed.get("invoice_number", "")),
         ("date", parsed.get("invoice_date", "")),
         ("purpose", ""),
@@ -94,7 +111,7 @@ if app_password:
 else:
     st.warning("Приложение не защищено паролем. Установите APP_PASSWORD в Secrets перед предоставлением ссылки коллегам.")
 
-st.write("Загрузите текущий Excel и до 8 PDF-счетов. Проверьте позиции, выберите лист для каждого счёта и скачайте один обновлённый Excel.")
+st.write("Загрузите текущий Excel и до 8 PDF-счетов. Приложение предложит лист по покупателю; если определить его нельзя, укажите лист вручную. Проверьте позиции и скачайте обновлённый Excel.")
 
 c1, c2 = st.columns(2, gap="large")
 with c1:
@@ -223,28 +240,49 @@ if not documents:
     st.stop()
 
 st.subheader("4. Проверка позиций и выбор листов")
-st.caption("Для каждого счёта выберите лист отдельно. Можно исправить значения и исключить ненужные строки.")
+st.caption("Для каждого счёта лист определяется по покупателю, если поле выбора не заполнено. При сомнении обязательно выберите его вручную. Любой предложенный лист можно изменить.")
 prepared = []
+pending_sheets = []
 batch_seen = set()
+sheet_rules = private_sheet_rules()
 for index, doc in enumerate(documents, 1):
     doc_id, parsed = doc["id"], doc["parsed"]
     label = f"Счёт {index} из {len(documents)} · {doc['filename']} · {len(parsed.get('items', []))} позиций"
     with st.expander(label, expanded=(len(documents) == 1 or index == 1)):
-        sh = st.selectbox("Записать на лист", sheets, key=f"sheet_{doc_id}")
-        mapping = SHEET_MAPS[sh]
-        if mapping.caveat:
-            st.info(mapping.caveat)
         for warn in parsed.get("warnings", [])[:5]:
             st.warning(str(warn))
         m1, m2 = st.columns(2)
         with m1:
             supplier = st.text_input("Поставщик", key=f"supplier_{doc_id}")
             invoice = st.text_input("Номер счёта", key=f"invoice_{doc_id}")
+            buyer = st.text_input("Покупатель из счёта", key=f"buyer_{doc_id}")
         with m2:
             invoice_date = st.text_input("Дата счёта (ДД.ММ.ГГГГ)", key=f"date_{doc_id}")
             purpose = st.text_input("Назначение / объект (при необходимости)", key=f"purpose_{doc_id}")
+            buyer_inn = st.text_input("ИНН покупателя (если есть)", key=f"buyer_inn_{doc_id}")
+
+        selected_sheet = st.selectbox(
+            "Записать на лист",
+            [""] + sheets,
+            index=0,
+            format_func=lambda item: item or "Автоматически определить по покупателю",
+            key=f"sheet_{doc_id}",
+        )
+        if selected_sheet:
+            sh = selected_sheet
+            st.caption(f"Лист выбран вручную: {sh}")
+        else:
+            suggestion = suggest_sheet(sheets, buyer, buyer_inn, sheet_rules)
+            sh = suggestion.sheet
+            if sh:
+                st.success(f"Предложенный лист: {sh}. {suggestion.explanation}. Проверьте выбор перед скачиванием.")
+            else:
+                st.warning(f"Лист не определён: {suggestion.explanation}. Выберите его вручную в списке выше.")
+        mapping = SHEET_MAPS[sh] if sh else None
+        if mapping and mapping.caveat:
+            st.info(mapping.caveat)
         status = ""
-        if mapping.status_col:
+        if mapping and mapping.status_col:
             status = st.selectbox("Статус оплаты", ["не оплачено", "оплачено", "часть аванс"], key=f"status_{doc_id}")
 
         rows = []
@@ -278,6 +316,10 @@ for index, doc in enumerate(documents, 1):
         if not chosen:
             st.caption("Нет выбранных строк — этот счёт не попадёт в Excel.")
             continue
+        if not sh:
+            pending_sheets.append(doc["filename"])
+            st.error("Для выбранных позиций не определён лист. Укажите лист вручную; иначе Excel не будет создан.")
+            continue
         total = 0.0
         bad_math = []
         for row in chosen:
@@ -306,6 +348,9 @@ for index, doc in enumerate(documents, 1):
                          "pdf_filename": doc["filename"]})
 
 st.subheader("5. Скачать результат")
+if pending_sheets:
+    st.error("Невозможно сформировать Excel: не определён лист для " + ", ".join(pending_sheets[:8]) + ". Укажите лист для каждого из этих счетов.")
+    st.stop()
 if not prepared:
     st.info("Отметьте хотя бы одну позицию в счёте, чтобы сформировать Excel.")
     st.stop()
